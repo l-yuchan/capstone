@@ -1,0 +1,96 @@
+#include <Arduino.h>
+
+const int TRIG_PIN = 10;
+const int ECHO_PIN = 11;
+
+float distanceQueue[3] = {0, 0, 0};
+int queueIndex = 0;
+int sampleCount = 0;
+
+unsigned long lastMeasureTime = 0;
+
+const unsigned long MEASURE_INTERVAL = 60;  // HC-SR04 측정 간격
+const unsigned long ECHO_TIMEOUT = 30000;   // 약 5 m 상당
+
+
+float measureDistance() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, ECHO_TIMEOUT);
+
+  if (duration == 0)
+    return -1;
+
+  return duration * 0.0343f / 2.0f;
+}
+
+
+float median3(float a, float b, float c) {
+  if (a > b) {
+    float t = a;
+    a = b;
+    b = t;
+  }
+
+  if (b > c) {
+    float t = b;
+    b = c;
+    c = t;
+  }
+
+  if (a > b) {
+    float t = a;
+    a = b;
+    b = t;
+  }
+
+  return b;
+}
+
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  digitalWrite(TRIG_PIN, LOW);
+}
+
+
+void loop() {
+  unsigned long now = millis();
+
+  if (now - lastMeasureTime >= MEASURE_INTERVAL) {
+    lastMeasureTime = now;
+
+    float distance = measureDistance();
+
+    // timeout이나 비정상 측정값은 queue에 넣지 않음
+    if (distance >= 2 && distance <= 400) {
+      distanceQueue[queueIndex] = distance;
+      queueIndex = (queueIndex + 1) % 3;
+
+      if (sampleCount < 3)
+        sampleCount++;
+
+      if (sampleCount == 3) {
+        float filteredDistance = median3(
+          distanceQueue[0],
+          distanceQueue[1],
+          distanceQueue[2]
+        );
+
+        Serial.print("Raw: ");
+        Serial.print(distance, 1);
+        Serial.print(" cm\tMedian: ");
+        Serial.print(filteredDistance, 1);
+        Serial.println(" cm");
+      }
+    }
+  }
+}

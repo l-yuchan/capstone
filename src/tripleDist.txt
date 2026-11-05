@@ -1,0 +1,79 @@
+#include <Arduino.h>
+
+constexpr uint8_t TRIG_PINS[] = {9, 11, 13};
+constexpr uint8_t ECHO_PINS[] = {8, 10, 12};
+constexpr uint8_t SENSOR_COUNT = 3;
+constexpr uint8_t SAMPLE_COUNT = 5;
+constexpr unsigned long ECHO_TIMEOUT_US = 30000;
+
+// Returns false if any of the five measurements times out.
+bool measureMedian(uint8_t sensor, float &median) {
+  float distances[SAMPLE_COUNT];
+  bool valid = true;
+
+  for (uint8_t sample = 0; sample < SAMPLE_COUNT; ++sample) {
+    digitalWrite(TRIG_PINS[sensor], LOW);
+    delayMicroseconds(2);
+    digitalWrite(TRIG_PINS[sensor], HIGH);
+    delayMicroseconds(10);
+    digitalWrite(TRIG_PINS[sensor], LOW);
+
+    const unsigned long duration =
+        pulseIn(ECHO_PINS[sensor], HIGH, ECHO_TIMEOUT_US);
+    if (duration == 0) {
+      valid = false;
+    } else {
+      distances[sample] = duration * 0.0343f / 2.0f;
+    }
+
+    // Allow echoes to die out before triggering this or the next sensor.
+    delay(60);
+  }
+
+  if (!valid) {
+    return false;
+  }
+
+  for (uint8_t i = 1; i < SAMPLE_COUNT; ++i) {
+    const float value = distances[i];
+    uint8_t j = i;
+    while (j > 0 && distances[j - 1] > value) {
+      distances[j] = distances[j - 1];
+      --j;
+    }
+    distances[j] = value;
+  }
+
+  median = distances[SAMPLE_COUNT / 2];
+  return true;
+}
+
+void setup() {
+  Serial.begin(9600);
+  for (uint8_t sensor = 0; sensor < SENSOR_COUNT; ++sensor) {
+    pinMode(TRIG_PINS[sensor], OUTPUT);
+    pinMode(ECHO_PINS[sensor], INPUT);
+    digitalWrite(TRIG_PINS[sensor], LOW);
+  }
+}
+
+void loop() {
+  for (uint8_t sensor = 0; sensor < SENSOR_COUNT; ++sensor) {
+    float median;
+    const bool valid = measureMedian(sensor, median);
+    Serial.print("Sensor ");
+    Serial.print(sensor + 1);
+    Serial.print(" (");
+    Serial.print(TRIG_PINS[sensor]);
+    Serial.print("/");
+    Serial.print(ECHO_PINS[sensor]);
+    Serial.print("): ");
+    if (valid) {
+      Serial.print(median, 1);
+      Serial.println(" cm");
+    } else {
+      Serial.println("N/A (echo timeout)");
+    }
+  }
+  Serial.println();
+}

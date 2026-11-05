@@ -1,0 +1,351 @@
+#include <Arduino.h>
+
+const uint8_t B_RED = 2;
+const uint8_t B_YELLOW = 3;
+const uint8_t B_GREEN = 4;
+
+const uint8_t A_RED = 5;
+const uint8_t A_YELLOW = 6;
+const uint8_t A_GREEN = 7;
+
+const uint8_t P_RED = 8;
+const uint8_t P_GREEN = 9;
+
+const uint8_t BUTTON = 10;
+
+const uint8_t SONAR1_TRIG = 11;
+const uint8_t SONAR1_ECHO = 12;
+
+const uint8_t SONAR2_TRIG = 13;
+const uint8_t SONAR2_ECHO = A0;
+
+const uint8_t BUZZER = A1;
+const uint8_t VIBRATION = A2;
+
+const unsigned long GREEN_TIME = 6000;
+const unsigned long YELLOW_TIME = 2000;
+const unsigned long ALL_RED_TIME = 1000;
+const unsigned long CROSSING_TIME = 12000;
+const unsigned long RETURN_ALL_RED_TIME = 1000;
+
+const long SONAR1_DISTANCE = 30;
+const long SONAR2_DISTANCE = 35;
+
+const unsigned long SONAR_CHECK_INTERVAL = 100;
+const uint8_t CLEAR_READINGS_REQUIRED = 3;
+
+enum State
+{
+  A_GREEN_STATE,
+  A_YELLOW_STATE,
+  ALL_RED_AFTER_A,
+  B_GREEN_STATE,
+  B_YELLOW_STATE,
+  ALL_RED_AFTER_B,
+  PEDESTRIAN_CROSSING,
+  PEDESTRIAN_WAIT_CLEAR,
+  PEDESTRIAN_RETURN
+};
+
+State state = A_GREEN_STATE;
+State resumeState = B_GREEN_STATE;
+
+unsigned long stateStarted = 0;
+unsigned long lastPulseStarted = 0;
+unsigned long lastSonarCheck = 0;
+
+bool requestPending = false;
+bool feedbackOn = false;
+uint8_t clearReadings = 0;
+
+long readSonar(uint8_t trig, uint8_t echo)
+{
+  unsigned long duration = 0;
+  int i = 0;
+  while (duration == 0 && i < 10)
+  {
+    i++;
+    digitalWrite(trig, LOW);
+    delayMicroseconds(2);
+    digitalWrite(trig, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(trig, LOW);
+
+    duration = pulseIn(echo, HIGH, 25000UL);
+  }
+
+  if (duration == 0)
+    return -1;
+
+  return duration / 58;
+}
+
+void setup()
+{
+  pinMode(B_RED, OUTPUT);
+  pinMode(B_YELLOW, OUTPUT);
+  pinMode(B_GREEN, OUTPUT);
+
+  pinMode(A_RED, OUTPUT);
+  pinMode(A_YELLOW, OUTPUT);
+  pinMode(A_GREEN, OUTPUT);
+
+  pinMode(P_RED, OUTPUT);
+  pinMode(P_GREEN, OUTPUT);
+
+  pinMode(BUTTON, INPUT_PULLUP);
+
+  pinMode(SONAR1_TRIG, OUTPUT);
+  pinMode(SONAR1_ECHO, INPUT);
+
+  pinMode(SONAR2_TRIG, OUTPUT);
+  pinMode(SONAR2_ECHO, INPUT);
+
+  pinMode(BUZZER, OUTPUT);
+  pinMode(VIBRATION, OUTPUT);
+
+  digitalWrite(A_RED, LOW);
+  digitalWrite(A_YELLOW, LOW);
+  digitalWrite(A_GREEN, HIGH);
+
+  digitalWrite(B_RED, HIGH);
+  digitalWrite(B_YELLOW, LOW);
+  digitalWrite(B_GREEN, LOW);
+
+  digitalWrite(P_RED, HIGH);
+  digitalWrite(P_GREEN, LOW);
+
+  digitalWrite(VIBRATION, LOW);
+
+  stateStarted = millis();
+
+  Serial.begin(9600);
+}
+
+void loop()
+{
+  unsigned long now = millis();
+
+  if (digitalRead(BUTTON) == LOW)
+  {
+    requestPending = true;
+  }
+
+  switch (state)
+  {
+  case A_GREEN_STATE:
+    if (now - stateStarted >= GREEN_TIME)
+    {
+      digitalWrite(A_GREEN, LOW);
+      digitalWrite(A_YELLOW, HIGH);
+
+      state = A_YELLOW_STATE;
+      stateStarted = now;
+    }
+    break;
+
+  case A_YELLOW_STATE:
+    if (now - stateStarted >= YELLOW_TIME)
+    {
+      digitalWrite(A_YELLOW, LOW);
+      digitalWrite(A_RED, HIGH);
+
+      state = ALL_RED_AFTER_A;
+      stateStarted = now;
+    }
+    break;
+
+  case ALL_RED_AFTER_A:
+    if (now - stateStarted >= ALL_RED_TIME)
+    {
+      if (requestPending)
+      {
+        long distance = readSonar(SONAR1_TRIG, SONAR1_ECHO);
+        Serial.println(distance);
+
+        if (distance > 0 && distance <= SONAR1_DISTANCE)
+        {
+          requestPending = false;
+          resumeState = B_GREEN_STATE;
+
+          digitalWrite(P_RED, LOW);
+          digitalWrite(P_GREEN, HIGH);
+
+          tone(BUZZER, 1800);
+          digitalWrite(VIBRATION, HIGH);
+
+          feedbackOn = true;
+          lastPulseStarted = now;
+
+          state = PEDESTRIAN_CROSSING;
+          stateStarted = now;
+          break;
+        }
+      }
+
+      digitalWrite(B_RED, LOW);
+      digitalWrite(B_GREEN, HIGH);
+
+      state = B_GREEN_STATE;
+      stateStarted = now;
+    }
+    break;
+
+  case B_GREEN_STATE:
+    if (now - stateStarted >= GREEN_TIME)
+    {
+      digitalWrite(B_GREEN, LOW);
+      digitalWrite(B_YELLOW, HIGH);
+
+      state = B_YELLOW_STATE;
+      stateStarted = now;
+    }
+    break;
+
+  case B_YELLOW_STATE:
+    if (now - stateStarted >= YELLOW_TIME)
+    {
+      digitalWrite(B_YELLOW, LOW);
+      digitalWrite(B_RED, HIGH);
+
+      state = ALL_RED_AFTER_B;
+      stateStarted = now;
+    }
+    break;
+
+  case ALL_RED_AFTER_B:
+    if (now - stateStarted >= ALL_RED_TIME)
+    {
+      if (requestPending)
+      {
+        long distance = readSonar(SONAR1_TRIG, SONAR1_ECHO);
+        Serial.println(distance);
+
+        if (distance > 0 && distance <= SONAR1_DISTANCE)
+        {
+          requestPending = false;
+          resumeState = A_GREEN_STATE;
+
+          digitalWrite(P_RED, LOW);
+          digitalWrite(P_GREEN, HIGH);
+
+          tone(BUZZER, 1800);
+          digitalWrite(VIBRATION, HIGH);
+
+          feedbackOn = true;
+          lastPulseStarted = now;
+
+          state = PEDESTRIAN_CROSSING;
+          stateStarted = now;
+          break;
+        }
+      }
+
+      digitalWrite(A_RED, LOW);
+      digitalWrite(A_GREEN, HIGH);
+
+      state = A_GREEN_STATE;
+      stateStarted = now;
+    }
+    break;
+
+  case PEDESTRIAN_CROSSING:
+  {
+    unsigned long elapsed = now - stateStarted;
+
+    if (elapsed >= CROSSING_TIME)
+    {
+      noTone(BUZZER);
+      digitalWrite(VIBRATION, LOW);
+
+      feedbackOn = false;
+      clearReadings = 0;
+      lastSonarCheck = 0;
+
+      state = PEDESTRIAN_WAIT_CLEAR;
+      stateStarted = now;
+      break;
+    }
+
+    unsigned long period;
+
+    if (elapsed < CROSSING_TIME / 3)
+      period = 1000;
+    else if (elapsed < CROSSING_TIME * 2 / 3)
+      period = 600;
+    else
+      period = 300;
+
+    if (feedbackOn)
+    {
+      if (now - lastPulseStarted >= 120)
+      {
+        noTone(BUZZER);
+        digitalWrite(VIBRATION, LOW);
+        feedbackOn = false;
+      }
+    }
+    else if (now - lastPulseStarted >= period)
+    {
+      tone(BUZZER, 1800);
+      digitalWrite(VIBRATION, HIGH);
+
+      feedbackOn = true;
+      lastPulseStarted = now;
+    }
+
+    break;
+  }
+
+  case PEDESTRIAN_WAIT_CLEAR:
+    if (now - lastSonarCheck >= SONAR_CHECK_INTERVAL)
+    {
+      lastSonarCheck = now;
+
+      long distance = readSonar(SONAR2_TRIG, SONAR2_ECHO);
+
+      if (distance > 0 && distance <= SONAR2_DISTANCE)
+      {
+        clearReadings = 0;
+      }
+      else
+      {
+        clearReadings++;
+
+        if (clearReadings >= CLEAR_READINGS_REQUIRED)
+        {
+          digitalWrite(P_GREEN, LOW);
+          digitalWrite(P_RED, HIGH);
+
+          clearReadings = 0;
+
+          state = PEDESTRIAN_RETURN;
+          stateStarted = now;
+        }
+      }
+    }
+    break;
+
+  case PEDESTRIAN_RETURN:
+    if (now - stateStarted >= RETURN_ALL_RED_TIME)
+    {
+      if (resumeState == A_GREEN_STATE)
+      {
+        digitalWrite(A_RED, LOW);
+        digitalWrite(A_GREEN, HIGH);
+
+        state = A_GREEN_STATE;
+      }
+      else
+      {
+        digitalWrite(B_RED, LOW);
+        digitalWrite(B_GREEN, HIGH);
+
+        state = B_GREEN_STATE;
+      }
+
+      stateStarted = now;
+    }
+    break;
+  }
+}

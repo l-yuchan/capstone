@@ -1,0 +1,144 @@
+#include <Arduino.h>
+#include <SoftwareSerial.h>
+#include <DFRobotDFPlayerMini.h>
+
+SoftwareSerial mp3Serial(10, 11); // RX, TX
+DFRobotDFPlayerMini mp3;
+
+unsigned long lastPlay = 0;
+int track = 1;
+
+void setup() {
+  Serial.begin(9600);
+
+  Serial.println();
+  Serial.println("=== MP3-TF-16P Debug Test ===");
+
+  Serial.println("Starting mp3Serial...");
+  mp3Serial.begin(9600);
+
+  Serial.println("Initializing DFPlayer...");
+
+  if (!mp3.begin(mp3Serial, true, true)) {
+    Serial.println("DFPlayer initialization FAILED.");
+    Serial.println("Check:");
+    Serial.println("  - Wiring");
+    Serial.println("  - SD card");
+    Serial.println("  - 5V/GND");
+    Serial.println("  - RX/TX direction");
+    Serial.println("  - 9600 baud");
+  } else {
+    Serial.println("DFPlayer initialization SUCCESS.");
+  }
+
+  delay(500);
+
+  mp3.volume(20); // 0~30
+  Serial.println("Volume set to 20.");
+
+  lastPlay = millis() - 2000;
+}
+
+void loop() {
+  if (millis() - lastPlay >= 2000) {
+    lastPlay = millis();
+
+    Serial.print("Trying track ");
+    Serial.println(track);
+
+    mp3.play(track);
+
+    track++;
+
+    if (track > 20) {
+      track = 1;
+    }
+  }
+
+  while (mp3.available()) {
+    uint8_t type = mp3.readType();
+    int value = mp3.read();
+
+    Serial.print("DFPlayer response: type=");
+    Serial.print(type);
+    Serial.print(", value=");
+    Serial.print(value);
+    Serial.print(" -> ");
+
+    switch (type) {
+      case TimeOut:
+        Serial.println("Time Out");
+        break;
+
+      case WrongStack:
+        Serial.println("Wrong Stack");
+        break;
+
+      case DFPlayerCardInserted:
+        Serial.println("Card Inserted");
+        break;
+
+      case DFPlayerCardRemoved:
+        Serial.println("Card Removed");
+        break;
+
+      case DFPlayerCardOnline:
+        Serial.println("Card Online");
+        break;
+
+      case DFPlayerUSBInserted:
+        Serial.println("USB Inserted");
+        break;
+
+      case DFPlayerUSBRemoved:
+        Serial.println("USB Removed");
+        break;
+
+      case DFPlayerPlayFinished:
+        Serial.print("Play Finished: ");
+        Serial.println(value);
+        break;
+
+      case DFPlayerError:
+        switch (value) {
+          case Busy:
+            Serial.println("Error: Card not found / busy");
+            break;
+
+          case Sleeping:
+            Serial.println("Error: Sleeping");
+            break;
+
+          case SerialWrongStack:
+            Serial.println("Error: Serial Wrong Stack");
+            break;
+
+          case CheckSumNotMatch:
+            Serial.println("Error: Checksum Not Match");
+            break;
+
+          case FileIndexOut:
+            Serial.println("Error: File Index Out");
+            break;
+
+          case FileMismatch:
+            Serial.println("Error: Cannot Find File");
+            break;
+
+          case Advertise:
+            Serial.println("Error: Advertise");
+            break;
+
+          default:
+            Serial.print("Unknown error: ");
+            Serial.println(value);
+            break;
+        }
+        break;
+
+      default:
+        Serial.println("Other response");
+        break;
+    }
+  }
+}
