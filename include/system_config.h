@@ -9,12 +9,18 @@ constexpr uint16_t MIN_MM[3] = {40, 40, 20};
 constexpr uint16_t MAX_MM[3] = {100, 100, 70};
 constexpr uint16_t MAIN_TARGET_MM = 45;
 constexpr uint16_t LEVEL_BAND_MM = 20;
-constexpr uint16_t PH_TARGET = 700;  // pH * 100
-constexpr uint16_t PH_BAND = 20;
+// pH * 1000; sensor telemetry stays pH * 100 (resolution 0.01).
+constexpr uint16_t PH_BAND = 10;
+constexpr uint32_t ARM_CHECK_MS = 1000;
+constexpr uint32_t HEALTHY_MS = 10000;
+constexpr uint32_t RETRY_MS = 30000;
+constexpr uint32_t RTC_POLL_MS = 5000;
+constexpr uint32_t LOG_MS = 10000;
+constexpr uint32_t HOURLY_PUMP_MS = 600000;
 constexpr uint32_t STALE_MS = 2500;
 // Rest after a completed pH exchange, not between pump pulses.
 constexpr uint32_t MIX_MS = 30000;
-constexpr uint32_t SESSION_PUMP_MS = 60000;
+constexpr uint32_t BURST_PUMP_MS = 60000;
 // Change only after measuring actual 5 V rail and two buffer voltages.
 constexpr float ADC_VREF = 5.0f;
 constexpr float PH_SLOPE = 3.5f;

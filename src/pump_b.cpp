@@ -1,6 +1,9 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <avr/wdt.h>
+#include <EEPROM.h>
+#include "ph_schedule.h"
+#include "local_rtc.h"
 #include "system_config.h"
 #include "telemetry.h"
 
@@ -17,7 +20,60 @@ uint8_t activeMask = 0;
 // -1: drain main, +1: fill main; hold correction until target is reached.
 int8_t levelCorrection = 0;
 uint32_t lastFresh = 0, lastTick = 0, stopped = 0, usedMs = 0;
+LocalRtc rtc;
+bool rtcPolled = false;
+bool clockValid = false, operatorStopped = false, healthy = false;
+uint32_t clockSeconds = 0, clockReadAt = 0, lastRtcPoll = 0;
+uint32_t healthySince = 0, lastArmCheck = 0, lastLog = 0, retrySince = 0;
+uint32_t uptimeSeconds = 0, uptimeRemainder = 0;
+uint32_t pumpMinutes[61] = {}, minuteAt = 0, hourlyUsed = 0;
+uint8_t minuteIndex = 0;
+uint16_t target = 0;
 const __FlashStringHelper *fault = nullptr;
+
+// Disable watchdog before C++ initialization, including after a watchdog reset.
+void earlyWatchdogOff() __attribute__((naked, section(".init3")));
+void earlyWatchdogOff() { MCUSR = 0; wdt_disable(); }
+
+void prefix(const __FlashStringHelper *event) {
+  Serial.print(F("[up=")); Serial.print(uptimeSeconds);
+  Serial.print(F("s time="));
+  if (clockValid) {
+    const uint32_t t = (clockSeconds + uint32_t(millis() - clockReadAt) / 1000) % 86400UL;
+    const uint8_t h = t / 3600, m = t / 60 % 60, sec = t % 60;
+    if (h < 10) Serial.print('0');
+    Serial.print(h); Serial.print(':');
+    if (m < 10) Serial.print('0');
+    Serial.print(m); Serial.print(':');
+    if (sec < 10) Serial.print('0');
+    Serial.print(sec);
+  } else Serial.print(F("UNKNOWN"));
+  Serial.print(F("] ")); Serial.print(event); Serial.print(' ');
+}
+
+void printPh(uint16_t value) {
+  Serial.print(value / 1000); Serial.print('.');
+  if (value % 1000 < 100) Serial.print('0');
+  if (value % 1000 < 10) Serial.print('0');
+  Serial.print(value % 1000);
+}
+
+void status() {
+  prefix(F("STATUS"));
+  Serial.print(operatorStopped ? F("STOPPED") : armed ? F("ARMED") : F("WAIT"));
+  Serial.print(F(" reason=")); Serial.print(fault ? fault : F("none"));
+  Serial.print(F(" pH="));
+  if (haveFrame) printPh(get16(frame + 5) * 10); else Serial.print(F("unknown"));
+  Serial.print(F(" target="));
+  if (clockValid) printPh(target); else Serial.print(F("unknown"));
+  Serial.print(F(" mm[high,low,main]="));
+  for (uint8_t i = 0; i < 3; ++i) {
+    Serial.print(get16(frame + 7 + 2 * i)); Serial.print(i == 2 ? ' ' : ',');
+  }
+  Serial.print(F("sensor_age_ms=")); Serial.print(uint32_t(millis() - lastFresh));
+  Serial.print(F(" pump_s[burst,hour]=")); Serial.print(usedMs / 1000);
+  Serial.print(','); Serial.println(hourlyUsed / 1000);
+}
 
 void receiveFrame(int count) {
   if (count != FRAME_SIZE) {
@@ -45,18 +101,29 @@ void setPumps(uint8_t mask) {
     if (mask & (1 << i)) digitalWrite(PUMP_PINS[i], PUMP_ON);
   }
   activeMask = mask;
-  Serial.print(F("PUMPS mask=")); Serial.print(mask, BIN);
-  Serial.print(F(" pH*100=")); Serial.print(get16(frame + 5));
-  Serial.print(F(" main_mm=")); Serial.println(get16(frame + 11));
+  prefix(F("PUMPS"));
+  Serial.print(F("ON="));
+  if (!mask) Serial.print(F("none"));
+  if (mask & 1) Serial.print(F(" high->main"));
+  if (mask & 2) Serial.print(F(" main->high"));
+  if (mask & 4) Serial.print(F(" low->main"));
+  if (mask & 8) Serial.print(F(" main->low"));
+  Serial.println();
 }
 
+// Pause outputs immediately but retain automatic recovery eligibility.
 void trip(const __FlashStringHelper *reason) {
   setPumps(0);
+  if (armed) retrySince = millis();
   armed = false;
   exchanging = false;
-  if (fault == nullptr) {
+  mixing = false;
+  levelCorrection = 0;
+  healthy = false;
+  if (fault != reason) {
     fault = reason;
-    Serial.print(F("FAULT: ")); Serial.println(reason);
+    retrySince = millis();
+    prefix(F("WAIT")); Serial.println(reason);
   }
 }
 
@@ -84,6 +151,36 @@ uint8_t transferMask(uint8_t tank, bool intoMain) {
   return 1 << (tank * 2 + (intoMain ? 0 : 1));
 }
 
+// Fixed-size nonblocking local-time command: tHH:MM:SS followed by newline.
+char timeInput[8];
+uint8_t timeLength = 0;
+bool enteringTime = false;
+uint32_t timeInputAt = 0;
+void timeCharacter(char c) {
+  if (c == '\r') return;
+  if (c == '\n') {
+    enteringTime = false;
+    bool valid = timeLength == 8;
+    for (uint8_t i = 0; i < timeLength; ++i) {
+      if (i == 2 || i == 5) valid &= timeInput[i] == ':';
+      else valid &= timeInput[i] >= '0' && timeInput[i] <= '9';
+    }
+    if (valid) {
+      const uint8_t h = (timeInput[0] - '0') * 10 + timeInput[1] - '0';
+      const uint8_t m = (timeInput[3] - '0') * 10 + timeInput[4] - '0';
+      const uint8_t sec = (timeInput[6] - '0') * 10 + timeInput[7] - '0';
+      valid = rtc.adjust(h, m, sec);
+    }
+    prefix(F("CLOCK"));
+    Serial.println(valid ? F("time set; verifying RTC") : F("set failed; use tHH:MM:SS + newline"));
+    clockValid = false; rtcPolled = false;
+  } else if (timeLength < sizeof(timeInput)) timeInput[timeLength++] = c;
+  else {
+    enteringTime = false;
+    prefix(F("CLOCK")); Serial.println(F("command too long"));
+  }
+}
+
 void setup() {
   // External pulldowns keep MOSFETs off before setup and during reset.
   wdt_disable();
@@ -95,15 +192,47 @@ void setup() {
   Wire.begin(Config::ADDRESS);
   Wire.onReceive(receiveFrame);
   wdt_enable(WDTO_1S);
-  Serial.println(F("DISARMED. Verify calibration/limits; a=arm, x=stop."));
+  rtc.begin();
+  operatorStopped = EEPROM.read(0) == 0x53;
+  prefix(F("BOOT")); Serial.println(F("auto recovery; x=latched stop, a=resume auto, ?=status, tHH:MM:SS=local clock"));
+  status();
 }
 
 void loop() {
   wdt_reset();
   const uint32_t now = millis();
-  // Budget counts wall time with ANY pump on, not twice for a pump pair.
-  if (activeMask != 0) usedMs += now - lastTick;
+  const uint32_t elapsed = now - lastTick;
   lastTick = now;
+  uptimeRemainder += elapsed;
+  uptimeSeconds += uptimeRemainder / 1000;
+  uptimeRemainder %= 1000;
+  // Conservative sliding hour: one-minute buckets retained for 60..61 minutes.
+  if (uint32_t(now - minuteAt) >= 60000) {
+    uint32_t steps = uint32_t(now - minuteAt) / 60000;
+    minuteAt += steps * 60000;
+    if (steps > 61) steps = 61;
+    while (steps--) {
+      minuteIndex = (minuteIndex + 1) % 61;
+      hourlyUsed -= pumpMinutes[minuteIndex];
+      pumpMinutes[minuteIndex] = 0;
+    }
+  }
+  if (activeMask != 0) {
+    usedMs += elapsed;
+    hourlyUsed += elapsed;
+    pumpMinutes[minuteIndex] += elapsed;
+  }
+  if (!rtcPolled || uint32_t(now - lastRtcPoll) >= Config::RTC_POLL_MS) {
+    lastRtcPoll = now;
+    rtcPolled = true;
+    uint32_t seconds = 0;
+    const bool readOk = rtc.seconds(seconds);
+    clockValid = readOk && !(seconds == clockSeconds && uint32_t(now - clockReadAt) >= Config::RTC_POLL_MS);
+    clockReadAt = now;
+    if (clockValid) clockSeconds = seconds;
+  }
+  if (clockValid)
+    target = targetPh(clockSeconds + uint32_t(now - clockReadAt) / 1000);
 
   bool received = false, bad = false;
   uint8_t incoming[FRAME_SIZE];
@@ -116,7 +245,6 @@ void loop() {
     received = true;
   }
   interrupts();
-  if (bad) trip(F("invalid sensor frame"));
   bool newFrame = false;
   if (received) {
     const uint16_t seq = get16(incoming + 2);
@@ -128,41 +256,69 @@ void loop() {
       newFrame = true;
     }
   }
-  bool fresh = haveFrame && now - lastFresh < Config::STALE_MS;
-  if (armed && !fresh) trip(F("sensor stream stale"));
-  if (armed && !levelsSafe()) trip(F("tank outside safe limits"));
-  if (armed && usedMs >= Config::SESSION_PUMP_MS)
-    trip(F("session pump budget exhausted"));
+  const bool fresh = haveFrame && uint32_t(now - lastFresh) < Config::STALE_MS;
+  if (bad) {
+    // A newer good packet must arrive after corruption, not just cached data.
+    haveFrame = false;
+  }
+  const __FlashStringHelper *problem = nullptr;
+  if (operatorStopped) problem = F("operator stop (a to resume)");
+  else if (bad || !fresh || !haveFrame) problem = F("waiting for valid fresh sensors");
+  else if (enteringTime) problem = F("setting local clock");
+  else if (!clockValid) problem = F("RTC invalid/unavailable; check time and OSF");
+  else if (!levelsSafe()) problem = F("tank outside safe limits");
+  else if (hourlyUsed >= Config::HOURLY_PUMP_MS) problem = F("rolling hour pump limit; cooling down");
+  else if (armed && usedMs >= Config::BURST_PUMP_MS) problem = F("burst limit; rest and reassess");
+  if (problem) trip(problem);
 
-  if (Serial.available()) {
+  if (enteringTime && uint32_t(now - timeInputAt) >= 5000) {
+    enteringTime = false;
+    prefix(F("CLOCK")); Serial.println(F("input timeout"));
+  }
+  // Commands never bypass safety checks or reset the rolling pump budget.
+  for (uint8_t i = 0; i < 16 && Serial.available(); ++i) {
     const char command = Serial.read();
     if (command == 'x') {
-      trip(F("operator stop"));
-    } else if (command == 'a' && !armed) {
-      if (!bad && fresh && levelsSafe()) {
-        fault = nullptr;
-        armed = true;
-        exchanging = false;
-        mixing = false;
-        levelCorrection = 0;
-        usedMs = 0;
-        stopped = now;
-        Serial.println(F("ARMED; continuous paired circulation enabled."));
-      } else Serial.println(F("ARM rejected: need fresh, valid, safe sensors."));
+      enteringTime = false;
+      operatorStopped = true;
+      EEPROM.update(0, 0x53);
+      trip(F("operator stop (a to resume)"));
+    } else if (enteringTime) {
+      timeCharacter(command);
+    } else if (command == 't') {
+      trip(F("setting local clock"));
+      enteringTime = true; timeLength = 0; timeInputAt = now;
+    } else if (command == 'a') {
+      operatorStopped = false;
+      EEPROM.update(0, 0);
+      prefix(F("AUTO")); Serial.println(F("resume requested; checking inputs"));
+    } else if (command == '?') status();
+  }
+  if (!armed && !problem && !operatorStopped) {
+    if (!healthy) { healthy = true; healthySince = now; }
+    if (uint32_t(now - lastArmCheck) >= Config::ARM_CHECK_MS) {
+      lastArmCheck = now;
+      if (uint32_t(now - healthySince) >= Config::HEALTHY_MS &&
+          (!fault || uint32_t(now - retrySince) >= Config::RETRY_MS)) {
+        fault = nullptr; armed = true; usedMs = 0;
+        exchanging = false; mixing = false; levelCorrection = 0;
+        prefix(F("ARMED")); Serial.println(F("inputs stable; automatic control active"));
+      }
     }
   }
+  if (uint32_t(now - lastLog) >= Config::LOG_MS) { lastLog = now; status(); }
   if (!armed || !newFrame) return;
 
   const uint16_t mainMm = get16(frame + 11);
-  const uint16_t ph = get16(frame + 5);
+  const uint16_t ph = get16(frame + 5) * 10;
   if (exchanging &&
-      ((exchangeTank == Config::HIGH_TANK && ph >= Config::PH_TARGET) ||
-       (exchangeTank == Config::LOW_TANK && ph <= Config::PH_TARGET))) {
+      ((exchangeTank == Config::HIGH_TANK && ph >= target) ||
+       (exchangeTank == Config::LOW_TANK && ph <= target))) {
     exchanging = false;
     mixing = true;
     stopped = now;
     setPumps(0);
-    Serial.println(F("MIXING; pH target reached."));
+    prefix(F("MIXING")); Serial.println(F("target reached; settling"));
   }
   if (mixing && now - stopped >= Config::MIX_MS) mixing = false;
 
@@ -179,10 +335,16 @@ void loop() {
     // Level correction overrides paired circulation, even while mixing.
     const bool intoMain = levelCorrection > 0;
     mask = transferMask(exchangeTank, intoMain);
-    if (mask == 0 && !exchanging) {
+    if (mask == 0) {
       const uint8_t otherTank = 1 - exchangeTank;
       mask = transferMask(otherTank, intoMain);
-      if (mask != 0) exchangeTank = otherTank;
+      if (mask != 0) {
+        exchangeTank = otherTank;
+        exchanging = false;
+        mixing = true;
+        stopped = now;
+        prefix(F("ALTERNATE")); Serial.println(F("level recovery via other reservoir"));
+      }
     }
     if (mask == 0) {
       trip(F("required level correction has no safe path"));
@@ -190,9 +352,9 @@ void loop() {
     }
   } else {
     if (!exchanging && !mixing &&
-        (ph < Config::PH_TARGET - Config::PH_BAND ||
-         ph > Config::PH_TARGET + Config::PH_BAND)) {
-      exchangeTank = ph < Config::PH_TARGET ? Config::HIGH_TANK
+        (ph < target - Config::PH_BAND ||
+         ph > target + Config::PH_BAND)) {
+      exchangeTank = ph < target ? Config::HIGH_TANK
                                             : Config::LOW_TANK;
       exchanging = true;
     }
