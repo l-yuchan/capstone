@@ -13,7 +13,8 @@ struct __FlashStringHelper {};
 #define INPUT_PULLUP 2
 inline uint32_t &fakeNow() { static uint32_t n = 0; return n; }
 inline uint32_t millis() { return fakeNow(); }
-inline void digitalWrite(uint8_t, uint8_t) {}
+inline uint8_t *pinOutputs() { static uint8_t pins[32] = {}; return pins; }
+inline void digitalWrite(uint8_t pin, uint8_t value) { pinOutputs()[pin] = value; }
 inline std::deque<int> &rtcBits() { static std::deque<int> bits; return bits; }
 inline bool &clockStuck() { static bool stuck = false; return stuck; }
 inline uint32_t micros() { static uint32_t n = 0; return n++; }

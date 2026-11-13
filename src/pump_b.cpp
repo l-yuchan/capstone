@@ -6,10 +6,11 @@
 #include "local_rtc.h"
 #include "system_config.h"
 #include "telemetry.h"
+#include "level_estimator.h"
 
 // high->main, main->high, low->main, main->low.
 constexpr uint8_t PUMP_PINS[] = {4, 5, 6, 7};
-constexpr uint8_t PUMP_ON = HIGH, PUMP_OFF = LOW; // Active-high MOSFET drivers.
+constexpr uint8_t PUMP_ON = LOW, PUMP_OFF = HIGH; // Active-low driver inputs.
 volatile uint8_t inbox[FRAME_SIZE];
 volatile bool pending = false, badPacket = false;
 uint8_t frame[FRAME_SIZE] = {};
@@ -30,6 +31,7 @@ uint32_t pumpMinutes[61] = {}, minuteAt = 0, hourlyUsed = 0;
 uint8_t minuteIndex = 0;
 uint16_t target = 0;
 const __FlashStringHelper *fault = nullptr;
+LevelEstimator levels;
 
 // Disable watchdog before C++ initialization, including after a watchdog reset.
 void earlyWatchdogOff() __attribute__((naked, section(".init3")));
@@ -68,7 +70,9 @@ void status() {
   if (clockValid) printPh(target); else Serial.print(F("unknown"));
   Serial.print(F(" mm[high,low,main]="));
   for (uint8_t i = 0; i < 3; ++i) {
-    Serial.print(get16(frame + 7 + 2 * i)); Serial.print(i == 2 ? ' ' : ',');
+    if (levels.known(i)) Serial.print(levels.mm(i));
+    else Serial.print(F("unknown"));
+    Serial.print(i == 2 ? ' ' : ',');
   }
   Serial.print(F("sensor_age_ms=")); Serial.print(uint32_t(millis() - lastFresh));
   Serial.print(F(" pump_s[burst,hour]=")); Serial.print(usedMs / 1000);
@@ -129,7 +133,8 @@ void trip(const __FlashStringHelper *reason) {
 
 bool levelsSafe() {
   for (uint8_t i = 0; i < 3; ++i) {
-    uint16_t d = get16(frame + 7 + 2 * i);
+    if (!levels.known(i)) continue;
+    uint16_t d = levels.mm(i);
     if (d <= Config::MIN_MM[i] || d >= Config::MAX_MM[i]) return false;
   }
   return true;
@@ -138,9 +143,10 @@ bool levelsSafe() {
 // Margin must exceed movement during measurement/communication/stop latency.
 constexpr uint16_t START_MARGIN_MM = 10;
 bool canTransfer(uint8_t source, uint8_t destination) {
-  return get16(frame + 7 + source * 2) <
+  return levels.known(source) && levels.known(destination) &&
+         levels.mm(source) <
              Config::MAX_MM[source] - START_MARGIN_MM &&
-         get16(frame + 7 + destination * 2) >
+         levels.mm(destination) >
              Config::MIN_MM[destination] + START_MARGIN_MM;
 }
 
@@ -149,6 +155,33 @@ uint8_t transferMask(uint8_t tank, bool intoMain) {
   uint8_t dest = intoMain ? Config::MAIN_TANK : tank;
   if (!canTransfer(source, dest)) return 0;
   return 1 << (tank * 2 + (intoMain ? 0 : 1));
+}
+
+void startExchangeIfNeeded(uint16_t ph) {
+  if (!exchanging && !mixing &&
+      (ph < target - Config::PH_BAND ||
+       ph > target + Config::PH_BAND)) {
+    exchangeTank = ph < target ? Config::HIGH_TANK
+                                          : Config::LOW_TANK;
+    exchanging = true;
+  }
+}
+
+void updateLevels() {
+  uint16_t measured[3];
+  for (uint8_t i = 0; i < 3; ++i) measured[i] = get16(frame + 7 + 2 * i);
+  const LevelMode previous = levels.mode();
+  levels.update(measured, frame[4]);
+  if (levels.mode() != previous) {
+    // Discard any correction inherited from a different measurement mode.
+    levelCorrection = 0;
+    prefix(F("LEVEL")); Serial.print(F("mode="));
+    switch (levels.mode()) {
+      case LevelMode::Measured: Serial.println(F("measured")); break;
+      case LevelMode::Estimated: Serial.println(F("estimated")); break;
+      case LevelMode::Unavailable: Serial.println(F("unavailable; pH pairs only")); break;
+    }
+  }
 }
 
 // Fixed-size nonblocking local-time command: tHH:MM:SS followed by newline.
@@ -182,7 +215,7 @@ void timeCharacter(char c) {
 }
 
 void setup() {
-  // External pulldowns keep MOSFETs off before setup and during reset.
+  // External pullups keep active-low driver inputs off before setup/during reset.
   wdt_disable();
   for (uint8_t pin : PUMP_PINS) {
     digitalWrite(pin, PUMP_OFF);
@@ -250,6 +283,7 @@ void loop() {
     const uint16_t seq = get16(incoming + 2);
     if (!haveFrame || seq != lastSequence) {
       memcpy(frame, incoming, FRAME_SIZE);
+      updateLevels();
       lastSequence = seq;
       lastFresh = now;
       haveFrame = true;
@@ -309,7 +343,6 @@ void loop() {
   if (uint32_t(now - lastLog) >= Config::LOG_MS) { lastLog = now; status(); }
   if (!armed || !newFrame) return;
 
-  const uint16_t mainMm = get16(frame + 11);
   const uint16_t ph = get16(frame + 5) * 10;
   if (exchanging &&
       ((exchangeTank == Config::HIGH_TANK && ph >= target) ||
@@ -321,6 +354,15 @@ void loop() {
     prefix(F("MIXING")); Serial.println(F("target reached; settling"));
   }
   if (mixing && now - stopped >= Config::MIX_MS) mixing = false;
+
+  if (levels.mode() == LevelMode::Unavailable) {
+    levelCorrection = 0;
+    startExchangeIfNeeded(ph);
+    // Preserve master fallback: matched pump pairs without one-way level control.
+    setPumps(exchanging ? uint8_t(0x03 << (exchangeTank * 2)) : 0);
+    return;
+  }
+  const uint16_t mainMm = levels.mm(Config::MAIN_TANK);
 
   if ((levelCorrection < 0 && mainMm >= Config::MAIN_TARGET_MM) ||
       (levelCorrection > 0 && mainMm <= Config::MAIN_TARGET_MM))
@@ -351,13 +393,7 @@ void loop() {
       return;
     }
   } else {
-    if (!exchanging && !mixing &&
-        (ph < target - Config::PH_BAND ||
-         ph > target + Config::PH_BAND)) {
-      exchangeTank = ph < target ? Config::HIGH_TANK
-                                            : Config::LOW_TANK;
-      exchanging = true;
-    }
+    startExchangeIfNeeded(ph);
     if (exchanging) {
       // Each direction is interlocked independently. Near a reservoir/main
       // limit only the direction that relieves that limit may remain on.
