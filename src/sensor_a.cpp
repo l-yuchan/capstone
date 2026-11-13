@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include "system_config.h"
 #include "telemetry.h"
+#include "level_estimator.h"
 
 // Preserved from tripleDist.txt; index order: high, low, main.
 constexpr uint8_t TRIG_PINS[] = {9, 11, 13};
@@ -22,7 +23,7 @@ bool measureMedian(uint8_t sensor, uint16_t &median) {
     const unsigned long duration =
         pulseIn(ECHO_PINS[sensor], HIGH, ECHO_TIMEOUT_US);
     const uint16_t mm = duration * 0.343f / 2.0f;
-    if (duration == 0 || mm < 20 || mm > 4000) valid = false;
+    if (duration == 0 || !validSonarMm(mm)) valid = false;
     distances[sample] = mm;
     delay(60);
   }

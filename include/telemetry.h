@@ -19,6 +19,9 @@ inline uint8_t checksum(const uint8_t *p) {
   return result;
 }
 inline bool validFrame(const uint8_t *p) {
-  return p[0] == 0xa5 && p[1] == 1 && p[4] == ALL_VALID &&
+  // Sonar failures are handled by the level estimator, not transport rejection.
+  // pH remains mandatory for every control mode.
+  return p[0] == 0xa5 && p[1] == 1 && (p[4] & 0xf0) == 0 &&
+         (p[4] & 0x08) != 0 &&
          get16(p + 5) <= 1400 && checksum(p) == p[FRAME_SIZE - 1];
 }
