@@ -325,3 +325,19 @@ g++ -std=c++11 -Wall -Wextra -Werror -Itest/host test/host/rtc_test.cpp -o /tmp/
 - Arduino Wire timeout: https://docs.arduino.cc/language-reference/en/functions/communication/wire/setWireTimeout/
 
 - DS3231 데이터시트(OSF, 시각 레지스터, 백업 전원): https://www.analog.com/media/en/technical-documentation/data-sheets/DS3231.pdf
+
+## B 센서 통신 자동 복구
+
+B는 마지막 새 프레임 이후 2.5초가 지나면 펌프를 끄고 I2C slave 수신부를
+`Wire.end()` / `Wire.begin(0x12)` 및 수신 콜백 등록으로 재초기화한다.
+부팅 후 프레임을 한 번도 받지 못한 경우에도 적용하며, 통신 장애가 지속되면
+2.5초 간격으로 재시도한다. 복구 시 `I2C sensor timeout; slave receiver reinitialized`를 기록한다.
+전체 보드를 재부팅하지 않으므로 시각, 수동 정지 상태, 누적 펌프 예산은 유지된다.
+재초기화 자체는 데이터 freshness를 갱신하지 않으며, 정상 데이터가 돌아온 뒤
+기존 정상 입력 확인 및 재시도 대기 조건을 만족해야 자동 제어가 재개된다.
+물리적인 배선 단선이나 계속 LOW로 고정된 버스는 하드웨어 점검이 필요하다.
+
+```sh
+g++ -std=c++11 -Wall -Wextra -Werror -Itest/host -Iinclude test/host/i2c_recovery_test.cpp -o /tmp/capstone-i2c-test
+/tmp/capstone-i2c-test
+```

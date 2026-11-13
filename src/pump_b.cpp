@@ -21,6 +21,7 @@ uint8_t activeMask = 0;
 // -1: drain main, +1: fill main; hold correction until target is reached.
 int8_t levelCorrection = 0;
 uint32_t lastFresh = 0, lastTick = 0, stopped = 0, usedMs = 0;
+uint32_t lastI2cRecovery = 0;
 LocalRtc rtc;
 bool rtcPolled = false;
 bool clockValid = false, operatorStopped = false, healthy = false;
@@ -129,6 +130,21 @@ void trip(const __FlashStringHelper *reason) {
     retrySince = millis();
     prefix(F("WAIT")); Serial.println(reason);
   }
+}
+
+// Reinitialize only the slave interface: retain clock, stop latch and pump budgets.
+void recoverI2c(uint32_t now) {
+  // Recovery runs after trip(), with every pump output already off.
+  noInterrupts();
+  Wire.end();
+  pending = false;
+  badPacket = false;
+  Wire.begin(Config::ADDRESS);
+  Wire.onReceive(receiveFrame);
+  interrupts();
+  lastI2cRecovery = now;
+  // Do not refresh lastFresh or forget lastSequence: replay is still stale.
+  prefix(F("I2C")); Serial.println(F("sensor timeout; slave receiver reinitialized"));
 }
 
 bool levelsSafe() {
@@ -304,6 +320,11 @@ void loop() {
   else if (hourlyUsed >= Config::HOURLY_PUMP_MS) problem = F("rolling hour pump limit; cooling down");
   else if (armed && usedMs >= Config::BURST_PUMP_MS) problem = F("burst limit; rest and reassess");
   if (problem) trip(problem);
+  // Retry even if no frame has arrived since boot; throttle persistent failures.
+  if (!fresh && uint32_t(now - lastFresh) >= Config::STALE_MS &&
+      uint32_t(now - lastI2cRecovery) >= Config::STALE_MS) {
+    recoverI2c(now);
+  }
 
   if (enteringTime && uint32_t(now - timeInputAt) >= 5000) {
     enteringTime = false;
