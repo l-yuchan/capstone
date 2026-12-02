@@ -6,11 +6,12 @@
 #define PROGMEM
 #endif
 
-// Local civil time, midnight first. Units: pH * 1000.
+// Local civil time, midnight first, with a daily mean of about pH 6.000.
+// Units: pH * 1000.
 inline uint16_t targetPh(uint32_t seconds) {
   static const uint16_t values[24] PROGMEM = {
-    8084,8080,8066,8058,8067,8075,8084,8092,8104,8119,8134,8158,
-    8146,8122,8087,8099,8096,8096,8125,8105,8107,8100,8105,8090
+    5984,5980,5966,5958,5967,5975,5984,5992,6004,6019,6034,6058,
+    6046,6022,5987,5999,5996,5996,6025,6005,6007,6000,6005,5990
   };
   seconds %= 86400UL;
   const uint8_t hour = seconds / 3600;

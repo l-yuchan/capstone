@@ -43,10 +43,12 @@ bool measureMedian(uint8_t sensor, uint16_t &median) {
 
 void setup() {
   Serial.begin(115200);
-  for (uint8_t i = 0; i < 3; ++i) {
-    pinMode(TRIG_PINS[i], OUTPUT);
-    pinMode(ECHO_PINS[i], INPUT);
-    digitalWrite(TRIG_PINS[i], LOW);
+  if (!Config::PH_ONLY) {
+    for (uint8_t i = 0; i < 3; ++i) {
+      pinMode(TRIG_PINS[i], OUTPUT);
+      pinMode(ECHO_PINS[i], INPUT);
+      digitalWrite(TRIG_PINS[i], LOW);
+    }
   }
   Wire.begin();  // A is master, B receives.
   Wire.setWireTimeout(25000, true);
@@ -55,10 +57,12 @@ void setup() {
 void loop() {
   uint8_t frame[FRAME_SIZE] = {0xa5, 1};
   put16(frame + 2, ++sequence);
-  for (uint8_t i = 0; i < 3; ++i) {
-    uint16_t mm = 0;
-    if (measureMedian(i, mm)) frame[4] |= (1 << i);
-    put16(frame + 7 + i * 2, mm);
+  if (!Config::PH_ONLY) {
+    for (uint8_t i = 0; i < 3; ++i) {
+      uint16_t mm = 0;
+      if (measureMedian(i, mm)) frame[4] |= (1 << i);
+      put16(frame + 7 + i * 2, mm);
+    }
   }
   uint16_t samples[10];
   bool phValid = true;
@@ -97,4 +101,5 @@ void loop() {
     Serial.print(get16(frame + 7 + 2 * i)); Serial.print(' ');
   }
   Serial.print(F(" I2C=")); Serial.println(status);
+  if (Config::PH_ONLY) delay(900);  // Keep frames roughly one second apart.
 }

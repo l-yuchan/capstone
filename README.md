@@ -7,8 +7,8 @@
   SEN0161 V1.1 pH와 I2C 송신을 추가했다. 원본 txt는 참고용으로 보존했다.
 - `src/pump_b.cpp`: B. I2C 수신, 수위 우선 제어, pH 교환, 펌프 인터록.
 - `include/system_config.h`: 수조별 안전 거리, pH 허용 대역, 구동량/대기 시간 설정.
-- `include/ph_schedule.h`: 제공된 24개 시각의 목표 pH와 일일 선형 보간.
-- `include/local_rtc.h`: B 전용 소프트웨어 I2C의 DS3231 시계 접근.
+- `include/ph_schedule.h`: 24개 시각의 목표 pH와 일일 선형 보간.
+- `include/local_clock.h`: 입력한 시각부터 millis()로 진행하는 소프트웨어 시계.
 - `src/mix_tank_c.cpp`: 센서 없이 수동 펌프를 시험하는 standalone 개발 유틸.
 - `include/level_estimator.h`: 초음파 실패 시 동일 단면적 수조의 수위 추정.
 - `include/telemetry.h`: 두 보드가 공유하는 14바이트 통신 형식.
@@ -34,7 +34,6 @@ active-low 입력 펌프 드라이버 4개를 가정한다(LOW=ON, HIGH=OFF).
 | B 펌프 2 | D5: 메인 → 고탄산 |
 | B 펌프 3 | D6: 저탄산 → 메인 |
 | B 펌프 4 | D7: 메인 → 저탄산 |
-| B DS3231 RTC | SDA → A0, SCL → A1, 모듈 정격 전원, GND 공통, 백업 배터리 |
 
 펌프를 GPIO나 Uno의 5V 핀에 직접 연결하지 않는다.
 펌프 정격과 기동 전류에 맞는 별도 전원, 퓨즈, active-low 입력 드라이버,
@@ -56,11 +55,11 @@ A는 master, B는 주소 `0x12`의 slave다.
 ## 제어 동작
 
 B는 전원 투입 후 모든 펌프를 끈 상태에서 입력을 확인한다.
-유효한 pH 센서 프레임이 최신이고 측정/추정 가능한 수조가 안전 범위 안이며 RTC 시각이 유효한 상태가
+유효한 pH 센서 프레임이 최신이고 측정/추정 가능한 수조가 안전 범위 안이며 시리얼로 시각을 설정한 상태가
 10초간 유지되면 1초 간격 검사에서 자동 arm한다. 수동 시작 명령은 필요 없다.
 
 1. pH 무효/체크섬 오류, sequence 갱신 중단 2.5초, 안전 수위 경계 도달,
-   RTC 오류에서는 **즉시 펌프를 OFF**하고 `WAIT`로 전환한다.
+   시각 미설정 상태에서는 **즉시 펌프를 OFF**하고 `WAIT`로 전환한다.
    위험한 입력을 믿고 계속 펌핑하지 않고, 정상 입력을 기다린다.
    마지막 정지 후 최소 30초 대기와 정상 입력 10초를 모두 충족하면 자동 재시도한다.
    정상화되지 않으면 시간제한 없이 대기하며 10초마다 상태를 출력한다.
@@ -69,10 +68,11 @@ B는 전원 투입 후 모든 펌프를 끈 상태에서 입력을 확인한다.
    선택 수조로 안전한 경로가 없으면 다른 수조를 시도한다. 대체 경로를 사용하면
    기존 pH 교환을 취소하고 30초 혼합 대기로 전환한다. 그동안도 수위 보정은 수행한다.
    두 수조 모두 경로가 없으면 OFF 후 기다린다. 안전 경계 밖에서 자동 복구 펌핑은 하지 않는다.
-3. 목표 pH는 `include/ph_schedule.h`의 제공된 24개 값을 **현지 실제 시각**으로
+3. 목표 pH는 `include/ph_schedule.h`의 24개 값을 **현지 실제 시각**으로
    매초 선형 보간한다. 매일 반복하며 23:00 → 다음 날 00:00도 연결한다.
-   예: 18:00 = 8.125, 18:30 = 8.115, 19:00 = 8.105,
-   23:30 = 8.087. 내부 단위는 pH × 1000이고 반올림한다.
+   하루 평균 목표는 약 6.000이며 범위는 5.958~6.058이다.
+   18:00에는 6.025, 18:30에는 6.015, 19:00에는 6.005,
+   23:30에는 5.987을 목표로 한다. 내부 단위는 pH × 1000이고 반올림한다.
    센서 A와 통신 형식은 그대로 pH × 100이므로 실측 분해능은 0.01이다.
    기본 시작 대역은 목표 ± 0.010이다. 실제 센서 노이즈와 응답에 맞춰 `PH_BAND`를 조정한다.
 4. 대역 아래에서는 고탄산→메인 및 메인→고탄산을, 대역 위에서는 저탄산 쌍을
@@ -119,21 +119,57 @@ B의 `LEVEL mode=measured / estimated / unavailable` 로그로 모드 전환을 
 
 ### 실제 시각 설정
 
-DS3231을 B의 **A0/A1 전용 버스**에 연결한다. 센서 보드와 연결하는 A4/A5와
-분리하여 센서 master와 RTC master 접근의 충돌을 피한다. 모듈의 풀업/전압을 확인한다.
-백업 배터리를 장착한 뒤 B 시리얼 115200 baud에 다음처럼 현지 시각을 한 번 설정한다.
-개행(LF 또는 CRLF)을 반드시 전송한다.
+별도 시계 모듈은 필요 없다. B 보드의 시각은 부팅할 때마다 설정한다.
+자동으로 설정하려면 기존 B 시리얼 모니터를 닫고, 프로젝트 루트에서 다음을 실행한다.
+
+```sh
+python3 -m pip install pyserial
+python3 scripts/pump_monitor.py
+```
+
+기본 포트는 펌프 B의 `/dev/ttyACM0`이다. 다른 포트는 첫 번째 인수로 지정한다
+(Windows에서는 `COM4` 등). 래퍼를 실행하는 PC의 시각과 시간대를 실험 장소의
+현지 시각에 맞춘다. 래퍼는 115200 baud에서
+`BOOT auto recovery` 또는 시각 미설정 로그를 감지하면 PC 현지 시각을 전송한다.
+시각 입력이 누락되면 다음 미설정 로그에서 다시 전송하며, 보드의
+`CLOCK time set` 로그로 성공을 확인할 수 있다. USB 연결이 끊기면 같은 포트로 재연결한다.
+`x`, `a`, `?`, `tHH:MM:SS`는 Enter로 전송하고 Ctrl+C로 종료한다.
+로그는 기본적으로 `logs/pump-monitor-*.log`에 저장되며, `--log`로 경로를 지정할 수 있다.
+
+수동으로 설정하려면 B가 부팅할 때마다 시리얼 115200 baud에서
+실험 장소의 현재 현지 시각을 입력한다. 입력을 받기 전에는 `time=UNKNOWN`과
+`WAIT clock unset; send tHH:MM:SS + Enter`를 표시하고 펌프를 끈다.
+Enter로 개행(LF, CR 또는 CRLF)을 반드시 전송한다.
+`platformio.ini`의 `monitor_filters = send_on_enter`로 Enter를 누를 때 한 줄을 전송하고,
+`monitor_echo = yes`로 입력 중인 글자를 표시하며, `monitor_eol = LF`로 개행을 고정한다.
+설정을 바꾼 뒤 실행 중인 모니터를 닫고 다시 연다.
+`x`, `a`, `?`도 이 모니터에서는 Enter를 눌러야 전송된다.
+다른 터미널에서 글자마다 전송한다면 `t` 이후 5초 안에 명령을 마친다.
 
 ```text
 t18:00:00
 ```
 
-명령을 받으면 펌프를 끄고 RTC에 시·분·초를 기록하며 oscillator stop flag(OSF)를
-명시적으로 해제한다. 날짜/시간대 변환은 사용하지 않는다. 실험 장소의 현지 시각으로
-설정한다. 정상 RTC는 재부팅/정전 후에도 배터리로 시각을 유지한다.
-RTC는 5초마다 읽으며 통신 오류, 유효하지 않은 시각, OSF 또는 시각 진행 중단이면
-운전을 보류한다. RTC가 없거나 배터리가 소진된 상태에서는 부팅 시각을 실제 시각으로
-간주하지 않고 기다린다. 입력은 고정 크기 버퍼와 5초 timeout으로 처리한다.
+수신이 완료되면 보드가 다음처럼 실제로 받은 문자열(`t` 접두사 포함),
+시간 부분의 문자 수, 종료 문자를 출력한다. 이는 PC의 로컬 에코와 별개인 수신 확인이다.
+잘못된 입력, 길이 초과, 개행 누락에 따른 시간초과에도 수신 내용을 남긴다.
+
+```text
+[up=12s time=UNKNOWN] CLOCK_RX input="t18:00:00" chars=8 end=LF
+[up=12s time=18:00:00] CLOCK time set; millis clock running (reset requires time input)
+```
+
+명령을 받으면 펌프를 끄고, 올바른 시·분·초를 받은 시점부터 `millis()` 경과 시간을
+누적한다. 소수 초를 보존하여 반복 반올림 오차를 방지하고, 자정에는 00:00:00으로
+순환한다. `millis()`가 약 49.7일마다 순환해도 시간을 계속 누적한다.
+시각 설정 후 정상 입력 10초와 기존 재시도 대기 조건을 만족하면 자동 운전한다.
+잘못된 시각/미완성 입력은 기존 시계를 바꾸지 않는다. `x` 정지는 시각 설정으로 해제되지 않는다.
+입력은 고정 크기 버퍼와 5초 timeout으로 처리한다.
+
+시각은 RAM에만 저장된다. 전원 재투입, watchdog 또는 시리얼 모니터 연결에 따른
+리셋 후에는 다시 입력해야 하며, 입력 전에는 자동 운전하지 않는다.
+이 시계의 실제 시각 정확도는 Uno의 시간 기준 오차에 영향을 받으므로 장기 운전 시
+오차를 확인하고 같은 명령으로 보정한다. 목표 pH는 이 시계를 기준으로 일일 보간한다.
 
 ### 로그
 
@@ -141,7 +177,22 @@ RTC는 5초마다 읽으며 통신 오류, 유효하지 않은 시각, OSF 또�
 각 줄에는 가동 초와 현지 시각이 붙는다. `PUMPS ON=`은 비트마스크 대신
 `high->main`, `main->high`, `low->main`, `main->low`, `none`으로 경로를 표시한다.
 `STATUS`에는 `ARMED`/`WAIT`/`STOPPED`, 대기 이유, 실측/목표 pH,
-세 수조 거리(mm), 센서 데이터 경과 시간(ms), 구간/시간당 누적 펌프 초가 나온다.
+세 수조 거리(mm), 마지막 정상 수용 번호 `rx_seq`, 센서 상태 `sensor`,
+센서 데이터 경과 시간(ms), 구간/시간당 누적 펌프 초가 나온다.
+`rx_seq`는 B의 메인 루프가 정상 프레임으로 처리한 마지막 번호다.
+A의 `seq`와 비교하며, 아직 수용한 적이 없으면 `none`이고 경과 시간도 `unknown`이다.
+`sensor=fresh`는 2.5초 미만의 정상 데이터, `stale`은 2.5초 이상 갱신 중단,
+`invalid`는 오류 입력 후 다음 정상 프레임 대기, `none`은 정상 수용 이력이 없음을 뜻한다.
+오류 후에도 마지막 정상 `rx_seq`를 보존해 통신이 끊긴 지점을 확인할 수 있다.
+동일 번호 반복은 경과 시간을 갱신하지 않는다. 로그는 10초마다 출력되므로 A와
+B의 표시 번호가 항상 같지는 않다. `?`와 Enter로 B의 상태를 즉시 확인할 수도 있다.
+
+```text
+STATUS WAIT reason=waiting for valid fresh sensors ... rx_seq=126 sensor=stale sensor_age_ms=34464 ...
+```
+
+위처럼 A의 `seq`만 증가하고 B의 `rx_seq`가 멈춰 있으면 B에 새 정상 데이터가
+반영되지 않는 상태다. `rx_seq`는 pH 목표 도달이나 펌프 ON을 확인하는 번호는 아니다.
 `BOOT`, `ARMED`, `WAIT`, `MIXING`, `ALTERNATE`, `CLOCK`으로 이벤트를 구분한다.
 
 사용자가 설명한 실제 pH 순서(고탄산 수조 > 메인 목표 > 저탄산 수조)를 전제로 한다.
@@ -175,7 +226,7 @@ A의 세 센서 순차 측정은 통상 약 1초, timeout 포함 최대 약 1.45
 루프와 대기는 비차단 방식이며 시간 차는 unsigned 연산으로 약 49.7일의 `millis()` 순환을 처리한다.
 주기 작업에 동적 메모리 할당을 사용하지 않는다. 시간당 예산은 RAM에 있어 전원/보드 리셋 시
 초기화된다. 리셋을 반복하는 전원/배선 문제를 예산 우회로 사용해서는 안 된다.
-24시간 이상 무인 운전은 RTC 배터리, 공급액 용량, 센서/전원 안정성 및 하드웨어 인터록을
+24시간 이상 무인 운전은 입력 시각/시간 오차, 공급액 용량, 센서/전원 안정성 및 하드웨어 인터록을
 현장에서 확인한 뒤 진행한다. 소프트웨어의 장기 가동 구조와 실제 24시간 운전 보장은 구분한다.
 watchdog는 B 루프 정지 시 약 1초 후 리셋하지만 전기적 고장 차단을 대체하지 않는다.
 
@@ -222,16 +273,26 @@ A 전송 timeout은 25 ms로 제한한다.
 
 ## 빌드와 업로드
 
+현재 `platformio.ini`의 `CAPSTONE_PH_ONLY=1`은 초음파 수위 센서 고장에 대응하는 설정이다.
+센서 A는 A0의 pH만 측정하며, 펌프 B는 수위 데이터가 들어와도 무시한다.
+B는 기존 시각별 목표(하루 평균 pH 6.0)를 사용해 필요한 수조의 입·출력 펌프를 동시에 구동한다.
+신선하고 유효한 pH 입력, 시각 설정, 혼합 대기, 구동 시간 제한 및 `x` 정지는 계속 적용된다.
+이 모드에서는 수위 보정과 수위 경계 정지가 해제되므로 운전 중 수위는 직접 확인한다.
+초음파 수위 제어를 복원하려면 `CAPSTONE_PH_ONLY=0`으로 바꿔 두 보드를 다시 업로드한다.
+
 프로젝트 루트에서:
 
 ```text
 pio run -e sensor_a -e pump_b
-pio run -e sensor_a -t upload --upload-port <A 포트>
-pio run -e pump_b -t upload --upload-port <B 포트>
-pio device monitor --port <확인할 보드 포트> --baud 115200
+pio run -e sensor_a -t upload
+pio run -e pump_b -t upload
+pio device monitor -e sensor_a
+pio device monitor -e pump_b
 ```
 
-포트는 장치 관리자에서 식별한다. B 시리얼 모니터 연결 시 Uno가 리셋될 수 있으며,
+`platformio.ini`에서 센서 A는 `/dev/ttyACM1`, 펌프 B는 `/dev/ttyACM0`을 사용한다.
+포트가 다르면 업로드 시 `--upload-port`, 모니터 실행 시 `--port`로 지정한다.
+B 시리얼 모니터 연결 시 Uno가 리셋될 수 있으며,
 리셋 후 정상 입력 확인을 거쳐 자동 운전한다. `x` 정지 상태는 유지된다. Arduino IDE를 쓸 경우 각 cpp를 별도 sketch로 옮기고
 공유 헤더들도 각 sketch에 복사해야 한다.
 A와 B 양쪽을 함께 업데이트해야 초음파 실패 대응이 적용된다.
@@ -246,8 +307,8 @@ Active Low 릴레이 모듈과 D4~D7 핀을 사용하며, LOW=ON, HIGH=OFF다.
 
 ```text
 pio run -e mix_tank_c
-pio run -e mix_tank_c -t upload --upload-port <펌프 보드 포트>
-pio device monitor --port <펌프 보드 포트> --baud 115200
+pio run -e mix_tank_c -t upload
+pio device monitor -e mix_tank_c
 ```
 
 Serial Monitor에서 아래 소문자/숫자 명령을 보낸다.
@@ -281,7 +342,7 @@ Arduino IDE에서는 `mix_tank_c.cpp`를 `mix_tank_c.ino`로 복사하면
 
 | 조건 | 기대 결과 |
 | --- | --- |
-| B 부팅, 정상 센서 및 유효 RTC | 10초 정상 유지 후 자동 arm |
+| B 부팅, 정상 센서 및 입력한 시각 | 10초 정상 유지 후 자동 arm |
 | 메인 45 mm, 공급 수조 70 mm, 목표보다 pH 낮음/높음 | 고탄산/저탄산 쌍 ON |
 | 목표 도달 | OFF, 30초 혼합 후 재판단 |
 | 메인 거리 24 mm / 66 mm | 배출 / 보충 우선, 45 mm까지 보정 |
@@ -295,14 +356,14 @@ Arduino IDE에서는 `mix_tank_c.cpp`를 `mix_tank_c.ino`로 복사하면
 | 펌프가 켜진 상태에서 `x`, 이후 재부팅 | OFF 유지; `a` 후 정상 입력을 확인해야 재개 |
 | arm 구간 누적 펌프 ON 60초 | OFF/휴식 후 자동 재평가 |
 | 최근 60~61분 누적 ON 600초 | OFF, 예산 회복을 기다린 뒤 재개 |
-| RTC 연결 해제/OSF/시각 정지 | 다음 RTC 검사에서 OFF, 유효 시각 회복 후 재검사 |
+| 부팅 후 시각 미입력 / 보드 리셋 | OFF 유지, tHH:MM:SS 입력 후 정상 조건 재검사 |
 | 23:00 → 00:00 및 다음 날 18:00 | 자정 연속 보간, 동일 일일 목표 반복 |
 | 24시간 실제 운전 | 실제 유량/수위/목표/실측 pH/휴지 비율/예산/리셋 여부 기록 |
 
-호스트 테스트는 실제 펌프 소스를 Arduino/Wire/RTC 대역으로 실행한다.
-48시간의 움직이는 목표, 모든 시간점/중간점/자정, 센서/수위/RTC 오류와 자동 복구,
+호스트 테스트는 실제 펌프 소스를 Arduino/Wire 대역과 실제 소프트웨어 시계으로 실행한다.
+48시간의 움직이는 목표, 모든 시간점/중간점/자정, 센서/수위 오류와 자동 복구, 부팅 후 시각 입력 대기,
 수동 정지 유지, 대체 경로, 구동량 제한 및 millis 순환을 확인한다.
-이는 물리 센서, 소프트웨어 I2C 신호, 전기/유체 동작에 대한 실물 시험을 대신하지 않는다.
+이는 물리 센서, 전기/유체 동작에 대한 실물 시험을 대신하지 않는다.
 
 ```sh
 g++ -std=c++11 -Wall -Wextra -Werror -Iinclude test/level_estimator_test.cpp -o /tmp/capstone-level-test
@@ -311,8 +372,10 @@ g++ -std=c++11 -Wall -Wextra -Werror -Itest/host -Iinclude test/pump_control_tes
 /tmp/capstone-pump-test
 g++ -std=c++11 -Wall -Wextra -Werror -Itest/host -Iinclude test/host/controller_test.cpp -o /tmp/capstone-controller-test
 /tmp/capstone-controller-test
-g++ -std=c++11 -Wall -Wextra -Werror -Itest/host test/host/rtc_test.cpp -o /tmp/capstone-rtc-test
-/tmp/capstone-rtc-test
+g++ -std=c++11 -Wall -Wextra -Werror -Iinclude test/local_clock_test.cpp -o /tmp/capstone-clock-test
+/tmp/capstone-clock-test
+g++ -std=c++11 -Wall -Wextra -Werror -Itest/host -Iinclude test/host/time_input_test.cpp -o /tmp/capstone-time-input-test
+/tmp/capstone-time-input-test
 ```
 
 실험 단계에서는 펌프별 실측 유량, 시간당 교환량, pH 응답 지연,
@@ -323,8 +386,6 @@ g++ -std=c++11 -Wall -Wextra -Werror -Itest/host test/host/rtc_test.cpp -o /tmp/
 
 - DFRobot SEN0161 V1: https://wiki.dfrobot.com/sen0161
 - Arduino Wire timeout: https://docs.arduino.cc/language-reference/en/functions/communication/wire/setWireTimeout/
-
-- DS3231 데이터시트(OSF, 시각 레지스터, 백업 전원): https://www.analog.com/media/en/technical-documentation/data-sheets/DS3231.pdf
 
 ## B 센서 통신 자동 복구
 
